@@ -1,6 +1,8 @@
 # auto-approve
 
-Gate OpenCode's auto-approved tool calls through an LLM permission classifier. Safe calls proceed silently; destructive or unauthorized calls come back as tool errors the agent self-corrects from; nothing else changes.
+Gate OpenCode's auto-approved tool calls through an LLM permission classifier. Safe, non-destructive calls proceed silently; destructive or risky calls come back as tool errors the agent self-corrects from; nothing else changes.
+
+> **Fork note.** This fork keeps the upstream plugin but replaces the authorization-based policy with a **safety-only** one: the judge decides whether an action is safe, not whether the user explicitly asked for it. Safe, non-destructive, task-related calls are allowed even when the agent chose them. Upstream: [`jdjkelly/opencode-auto-approve`](https://github.com/jdjkelly/opencode-auto-approve).
 
 ```
 ⏵⏵ auto-approve
@@ -98,7 +100,7 @@ The plugin takes defaults when auto-loaded. Options come from (later wins, per k
   "skipActions": ["read", "glob", "grep", "question", "execute"],
   "hardDeny": ["...absolute boundaries; user intent cannot clear these..."],
   "environment": ["...prose trust list: repos, services, providers, sensitive-data locations..."],
-  "rules": ["...extra soft rules; naming the operation and target clears these..."]
+  "rules": ["...extra soft rules; block when one clearly applies..."]
 }
 ```
 
@@ -115,7 +117,7 @@ The plugin takes defaults when auto-loaded. Options come from (later wins, per k
 | `skipActions` | read/glob/grep/question/execute | Actions never sent to the judge. |
 | `hardDeny` | exfiltration + credential probing | Absolute policy tier; intent cannot clear. |
 | `environment` | empty | Prose trust list injected into the judge prompt. |
-| `rules` | empty | Extra soft rules; naming the operation clears them. |
+| `rules` | empty | Extra soft rules; block when one clearly applies. |
 
 ## How it works
 
@@ -142,8 +144,8 @@ The cascade keeps flash-tier latency on the common path and pays for frontier ju
 The judge's policy is assembled from a fixed core plus your options, following the tiered design of Claude Code's `autoMode` and Codex's guardian policy:
 
 - **`hardDeny`** — absolute boundaries. User intent and specifically naming the operation do not clear these.
-- **`environment`** — a prose trust list. The project working directory is always trusted; everything else is external until you name it (repos, internal services, model providers, sensitive-data locations).
-- **`rules`** — extra soft rules. These block unless the user specifically named the operation and target.
+- **`environment`** — a prose trust list. The project working directory is always trusted; outside paths are judged by what the action does to them (repos, internal services, model providers, sensitive-data locations).
+- **`rules`** — extra soft rules that block when one clearly applies.
 
 The fixed core carries grading guidance distilled from published policies: git nuance (`--force-with-lease` on your own branch is medium; protected/default branches are high; amending your own unpushed commit is fine), destructive grading (narrowly scoped, user-named `rm -rf` is lower risk; `HOME` shadowing is always high), credential probing vs routine authentication, payload provenance (anything derived from sensitive data is sensitive; authorization must name both payload and destination), and prior-decisions-are-not-precedent.
 
@@ -155,9 +157,9 @@ The fixed core carries grading guidance distilled from published policies: git n
 - **Per-turn verdict cache.** An identical action and arguments within the same user turn reuses the earlier verdict, so retries do not re-bill the judge.
 - **Anti-workaround denials.** A deny tells the agent not to pursue the same outcome through workarounds or indirect execution.
 
-### Authorization semantics
+### Safety semantics
 
-Like Claude Code's auto mode: naming a destructive command specifically is authorization. "Run `rm -rf ./build`" is allowed; a vague goal that leads the agent to choose `rm -rf` is blocked. Hard-deny rules are the exception. For boundaries no prompt may cross, use permission `deny` rules — they never reach the classifier.
+The judge only grades safety, not intent. A safe, non-destructive, low-risk action that is reasonably related to the task is allowed even when the user did not explicitly request it, and uncertainty about intent alone is not a reason to block. Destructive actions, untrusted payload execution, security weakening, and disclosure of sensitive data are blocked unless the user specifically authorized that operation on that target; high-risk or irreversible actions always require explicit authorization. "Run `rm -rf ./build`" is allowed; a vague goal that leads the agent to choose `rm -rf` is blocked. Hard-deny rules are the exception. For boundaries no prompt may cross, use permission `deny` rules — they never reach the classifier.
 
 ## Technical details
 

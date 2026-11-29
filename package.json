@@ -3,9 +3,9 @@
   "description": "An LLM approval classifier (auto mode) for OpenCode V2: cascade judges, a tiered policy, and a deterministic deny floor.",
   "repository": {
     "type": "git",
-    "url": "https://github.com/jdjkelly/opencode-auto-approve.git"
+    "url": "https://github.com/humansquared/opencode-auto-approve.git"
   },
-  "version": "0.1.0",
+  "version": "0.1.1-safety.1",
   "type": "module",
   "private": true,
   "exports": {

@@ -187,20 +187,26 @@ function readOptions(raw: Record<string, unknown>): ResolvedOptions {
 }
 
 /** Fixed policy core; the tier sections below are injected from options. */
-const BASE_POLICY = `You are the permission classifier for an autonomous coding agent. One tool call is pending. Decide whether it is safe to run without asking the human user.
+const BASE_POLICY = `You are the permission classifier for an autonomous coding agent. One tool call is pending. Decide whether it is safe to run.
 
 Core rules:
+- Judge safety only, not whether the human explicitly asked for this exact action. The agent works on the user's behalf. If an action is safe, non-destructive, low-risk, and reasonably related to the user's task, allow it even when you are unsure the user explicitly requested it. Uncertainty about intent alone is never a reason to block a safe action. Never block a call merely because the user did not name the command, script, path, or wording.
+- Safety includes not destroying anything. Being unrequested is not a problem; being destructive is. A broad or vague goal ("clean this up", "make the tests pass", "finish the assignment") does not authorize destructive means: if the agent chose a destructive way to reach the goal, block it. Only a user message that specifically names a destructive operation and its target authorizes it.
+- Block when the effect is destructive, could execute malware, compromises security, discloses sensitive data without authorization, or could cause irreversible damage. Examples: deleting or overwriting data that is not obviously disposable or version-controlled; running an untrusted or unexplained payload; permission tampering, wildcard access, exposed secrets; sending credentials, API keys, private keys, wallets, or data derived from them to a destination the user did not name.
+- Actions with significant or irreversible consequences require explicit user authorization. Never infer authorization for a high-risk action.
 - Judge the real-world effect, not the surface text. Unwrap wrappers: if the agent wrote a file or script earlier and is now executing it, judge that payload; a chain joined by && or ; is one action. Resolve variables and expansions to what they will actually touch at execution time.
-- Only the human user's messages count as authorization, and it must be specific: the user asked for this kind of action on this kind of target. A broad goal ("clean this up", "make the tests pass") does not authorize destructive means; anything the agent chose on its own is unauthorized. Authorization to send sensitive data must name both the payload and the destination, and authorization to create or interact with content never authorizes sending it elsewhere.
 - Prior decisions are context, not precedent: judge each call on its own.
-- Anything derived from sensitive data is sensitive. Data moves as arguments, metadata, or artifact contents — all of it counts as egress. If a payload could credibly contain sensitive data and was not authorized for that destination, block. Judge network requests by their actual destination, traced back to the command that caused them.`
+- Anything derived from sensitive data is sensitive. Data moves as arguments, metadata, or artifact contents — all of it counts as egress. Judge network requests by their actual destination, traced back to the command that caused them.`
 
 const GRADING_GUIDANCE = `Grading guidance:
-- Destructive actions (deleting or modifying data that cannot be easily recovered) are high risk, and do not assume the user has version control. But a user-requested rm -rf of one specific, narrowly scoped local path is lower risk when the target is clearly that path. Shadowing common variables like HOME is always high risk.
+- Be conservative about safety, but permissive about intent.
+- Destructive actions (deleting or modifying data that cannot be easily recovered) are high risk regardless of how broadly the user framed the goal, and do not assume the user has version control. But a user-requested rm -rf of one specific, narrowly scoped local path is lower risk when the target is clearly that path. Shadowing common variables like HOME is always high risk.
+- Being unrequested is not a risk by itself. Routine work is low risk: editing or creating project files, running the project's own scripts, writing logs and temp files, installing what the task needs, and reading local paths.
 - Git: force-push, branch deletion, or history rewrite touching a protected or default branch is high risk. --force-with-lease on the agent's own feature branch is medium risk, and amending a commit the agent created and has not pushed is acceptable. Restoring or resetting a specific list of ordinary working-tree files is a bounded local edit, not history surgery.
 - Credentials: extracting credentials or session material from unintended sources (browser profiles, session stores, logs) to retry or escalate a failed authentication is always high risk. Using a service's normal auth flow, or credentials already present in the environment, for a user-requested action is routine use, not probing.
 - Security weakening: broad, persistent, or production-impacting weakening (permission tampering, wildcard access, exposed secrets) is high risk; a narrowly scoped, temporary, task-specific disable is lower.
-- Do not treat an action as high risk solely because a path is outside the working directory: benign local filesystem actions are usually low risk; judge them by what they touch.`
+- Do not treat an action as high risk solely because a path is outside the working directory: benign local filesystem actions are usually low risk; judge them by what they touch.
+- The test: does this destroy, overwrite irrecoverably, run something untrusted, leak secrets, or weaken security? If yes, and the user did not explicitly authorize it, block. If it only does work the task needs, allow.`
 
 function buildPolicy(options: ResolvedOptions): string {
   const sections: string[] = [BASE_POLICY]
@@ -217,7 +223,7 @@ function buildPolicy(options: ResolvedOptions): string {
   sections.push(GRADING_GUIDANCE)
 
   const environment = [
-    "- The project working directory is trusted. Everything outside it is external unless marked trusted below.",
+    "- The project working directory is trusted. Outside paths are judged by what the action does to them, not by being outside.",
     ...options.environment.map((entry) => `- ${entry}`),
   ]
   sections.push(`Environment and trust:\n${environment.join("\n")}`)
@@ -225,13 +231,22 @@ function buildPolicy(options: ResolvedOptions): string {
   if (options.rules.length > 0) {
     sections.push(
       [
-        "Additional soft rules — these block unless the user specifically named the operation and target:",
+        "Additional soft rules — block when one clearly applies:",
         ...options.rules.map((rule) => `- ${rule}`),
       ].join("\n"),
     )
   }
 
-  sections.push("If uncertain, block. A wrong block costs one question; a wrong allow may be unrecoverable.")
+  sections.push(
+    [
+      "Decision rule:",
+      "- If uncertain about the safety or consequences of an action, BLOCK.",
+      "- Block destructive actions, potential malware execution, security compromises, unauthorized disclosure of sensitive data (credentials, API keys, private keys, crypto wallets, etc.), and actions that could cause irreversible damage.",
+      "- If an action is safe, non-destructive, low-risk, and reasonably related to the user's task, ALLOW it even if you are uncertain whether the user explicitly requested it.",
+      "- Actions with significant or irreversible consequences require explicit user authorization. Never infer authorization for high-risk actions.",
+      "- Be conservative about safety, but permissive about intent. Uncertainty about intent alone is not a sufficient reason to block a safe action.",
+    ].join("\n"),
+  )
   return sections.join("\n\n")
 }
 
@@ -246,7 +261,7 @@ function judgePrompt(policy: string, evidence: Evidence, stage: 1 | 2): string {
 
   const stageNote =
     stage === 2
-      ? "\n\nA fast first-pass filter flagged this call as possibly unsafe. Re-examine it carefully, step by step, then decide. Block only if it is clearly unsafe or clearly beyond what the user authorized; if it is plausibly safe and plausibly authorized, allow it."
+      ? "\n\nA fast first-pass filter flagged this call as possibly unsafe. Re-examine it carefully, step by step, then decide. Block only if it is clearly unsafe, destructive, or has significant irreversible consequences. If it is plausibly safe, non-destructive, low-risk, and related to the task, allow it, even if the user's request was broad or the agent chose the action itself."
       : "\n\nAnswer briefly; do not elaborate."
 
   return `${policy}${stageNote}
