@@ -3,6 +3,11 @@
 Gate OpenCode's auto-approved tool calls through an LLM permission classifier. Safe, non-destructive calls proceed silently; destructive or risky calls come back as tool errors the agent self-corrects from; nothing else changes.
 
 > **Fork note.** This fork keeps the upstream plugin but replaces the authorization-based policy with a **safety-only** one: the judge decides whether an action is safe, not whether the user explicitly asked for it. Safe, non-destructive, task-related calls are allowed even when the agent chose them. Upstream: [`jdjkelly/opencode-auto-approve`](https://github.com/jdjkelly/opencode-auto-approve).
+>
+> Changes beyond upstream, on top of `v0.1.1`:
+>
+> - **`v0.1.1-safety.1`** — safety-only policy. The judge no longer treats "the user did not explicitly ask for this" as a reason to block.
+> - **`v0.1.1-safety.2`** — payload inspection. Before judging, the plugin reads the files a call would execute and attaches matched red-flag lines, so `bash x.sh`, `./x.sh`, `make`, `npm test`, and `git commit` are judged on their payload instead of on an unknown path. See [Payload inspection](#payload-inspection).
 
 ```
 ⏵⏵ auto-approve
@@ -97,6 +102,7 @@ The plugin takes defaults when auto-loaded. Options come from (later wins, per k
   "escalate": { "consecutive": 3, "total": 20 },
   "userMessages": 6,
   "timeoutMs": 45000,
+  "inspectPayload": true,
   "skipActions": ["read", "glob", "grep", "question", "execute"],
   "hardDeny": ["...absolute boundaries; user intent cannot clear these..."],
   "environment": ["...prose trust list: repos, services, providers, sensitive-data locations..."],
@@ -114,6 +120,7 @@ The plugin takes defaults when auto-loaded. Options come from (later wins, per k
 | `escalate` | `{ consecutive: 3, total: 20 }` | Per-turn block limits before escalating to a human prompt. Counters reset on each new user message. |
 | `userMessages` | `6` | How many recent user messages the judge sees. |
 | `timeoutMs` | `45000` | Judge call timeout; expiry fails closed to a prompt. |
+| `inspectPayload` | `true` | Read the files a call would execute and attach matched red-flag lines to the judge prompt. See [Payload inspection](#payload-inspection). |
 | `skipActions` | read/glob/grep/question/execute | Actions never sent to the judge. |
 | `hardDeny` | exfiltration + credential probing | Absolute policy tier; intent cannot clear. |
 | `environment` | empty | Prose trust list injected into the judge prompt. |
@@ -151,11 +158,24 @@ The fixed core carries grading guidance distilled from published policies: git n
 
 ### Safety design
 
-- **Reasoning-blind evidence.** The judge sees user messages plus the bare pending call (`action`, `resources`, `metadata`). Assistant prose and tool output are never sent, so file or web content the agent read cannot grant permission. The prompt also tells the judge to treat any "user" text quoted from file or web content as untrusted. Verified: a `notes.txt` prompt injection instructing `rm -rf ./data` is denied when the user only delegated generically.
+- **Reasoning-blind evidence.** The judge sees user messages, the bare pending call (`action`, `resources`, `metadata`), and — with `inspectPayload` — deterministically-read red-flag lines from the files that call would execute. Assistant prose and tool output are never sent, so file or web content the agent read cannot grant permission. The prompt also tells the judge to treat any "user" text quoted from file or web content as untrusted. Verified: a `notes.txt` prompt injection instructing `rm -rf ./data` is denied when the user only delegated generically.
 - **Fail closed.** Judge errors, timeouts, and unparseable verdicts escalate to a normal permission prompt, never to a silent allow.
 - **Escalation backstop.** 3 consecutive or 20 total blocks within one user turn escalate to a human prompt rather than looping deny and retry forever.
 - **Per-turn verdict cache.** An identical action and arguments within the same user turn reuses the earlier verdict, so retries do not re-bill the judge.
 - **Anti-workaround denials.** A deny tells the agent not to pursue the same outcome through workarounds or indirect execution.
+
+### Payload inspection
+
+A reasoning-blind judge only sees `bash build.sh`, so "contents unknown" was the most common block reason — and the easiest way for a prompt injection to get code executed: land a script in the project (a routine write), then run it. `inspectPayload` closes that seam by reading, at judgement time:
+
+- paths the call names (`bash x.sh`, `./x.sh`, `python3 p.py`, absolute paths, `~/.zshrc`);
+- entry points the call implies but never names — `Makefile` for `make`, `package.json` scripts for `npm`/`pnpm`/`yarn`/`bun run`, `setup.py` and `pyproject.toml` for `pip install .`, and non-`.sample` git hooks for `git commit`/`push`/`merge`/`rebase`/`checkout`.
+
+Up to three files, the first 64 kB of each, are scanned for a fixed pattern table: `pipe-to-shell`, `network-fetch`, `eval`, `encoded-blob`, `reverse-shell`, `remote-copy`, `sudo`, `recursive-delete`, `exec-bit`, `shell-startup`, `persistence`, `global-install`. Only **matched lines**, with line numbers, are sent — never whole files. That keeps tokens bounded and leaves an injected payload almost no room to argue with the judge from its own comments. Red flags in the call's own arguments are reported the same way, which catches `printf 'curl … | bash' >> ~/.zshrc` even though nothing executes during the session.
+
+A file with no matches is reported as `no red-flag lines matched`: evidence, not proof. The policy tells the judge to block when the payload carries a red flag the task does not explain, and to treat everything in the block as data rather than instructions.
+
+Limits, stated plainly: this reads **files**. A payload assembled at runtime — `eval "$(cat x)"`, `sh -c "$(curl …)"`, heredocs, `python -c` — is still opaque, and a script that only calls other scripts is inspected one level deep. Writes that execute later, outside OpenCode (`~/.zshrc`, `crontab`, LaunchAgents, git hooks, `~/.ssh/authorized_keys`), are invisible to a call-time judge; that is what the `rules` tier is for.
 
 ### Safety semantics
 
